@@ -4,14 +4,11 @@ Export a YOLOv5 PyTorch model to TorchScript, ONNX, CoreML, TensorFlow (saved_mo
 TensorFlow exports authored by https://github.com/zldrobit
 
 Usage:
-    $ python path/to/export.py --weights yolov5s.pt --include torchscript onnx coreml saved_model pb tflite tfjs
+    $ python export.py --weights weights/best.pt --include torchscript onnx
 
 Inference:
-    $ python path/to/detect.py --weights yolov5s.pt
-                                         yolov5s.onnx  (must export with --dynamic)
-                                         yolov5s_saved_model
-                                         yolov5s.pb
-                                         yolov5s.tflite
+    $ python detect.py --weights weights/best.pt
+    $ python detect.py --weights weights/best.onnx  (must export with --dynamic)
 
 TensorFlow.js:
     $ cd .. && git clone https://github.com/zldrobit/tfjs-yolov5-example.git && cd tfjs-yolov5-example
@@ -39,7 +36,7 @@ ROOT = Path(os.path.relpath(ROOT, Path.cwd()))  # relative
 
 from models.common import Conv
 from models.experimental import attempt_load
-from models.yolo import Detect
+from models.yolo import Detect, DecoupledDetect
 from utils.activations import SiLU
 from utils.datasets import LoadImages
 from utils.general import colorstr, check_dataset, check_img_size, check_requirements, file_size, print_args, \
@@ -246,8 +243,8 @@ def export_tfjs(keras_model, im, file, prefix=colorstr('TensorFlow.js:')):
 
 
 @torch.no_grad()
-def run(data=ROOT / 'data/coco128.yaml',  # 'dataset.yaml path'
-        weights=ROOT / 'yolov5s.pt',  # weights path
+def run(data=ROOT / 'data/NEU-DET.yaml',  # 'dataset.yaml path'
+        weights=ROOT / 'weights/best.pt',  # weights path
         imgsz=(640, 640),  # image (height, width)
         batch_size=1,  # batch size
         device='cpu',  # cuda device, i.e. 0 or 0,1,2,3 or cpu
@@ -290,7 +287,7 @@ def run(data=ROOT / 'data/coco128.yaml',  # 'dataset.yaml path'
         if isinstance(m, Conv):  # assign export-friendly activations
             if isinstance(m.act, nn.SiLU):
                 m.act = SiLU()
-        elif isinstance(m, Detect):
+        elif isinstance(m, (Detect, DecoupledDetect)):
             m.inplace = inplace
             m.onnx_dynamic = dynamic
             # m.forward = m.forward_export  # assign forward (optional)
@@ -329,8 +326,8 @@ def run(data=ROOT / 'data/coco128.yaml',  # 'dataset.yaml path'
 
 def parse_opt():
     parser = argparse.ArgumentParser()
-    parser.add_argument('--data', type=str, default=ROOT / 'data/coco128.yaml', help='dataset.yaml path')
-    parser.add_argument('--weights', type=str, default=ROOT / 'yolov5s.pt', help='weights path')
+    parser.add_argument('--data', type=str, default=ROOT / 'data/NEU-DET.yaml', help='dataset.yaml path')
+    parser.add_argument('--weights', type=str, default=ROOT / 'weights/best.pt', help='weights path')
     parser.add_argument('--imgsz', '--img', '--img-size', nargs='+', type=int, default=[640, 640], help='image (h, w)')
     parser.add_argument('--batch-size', type=int, default=1, help='batch size')
     parser.add_argument('--device', default='cpu', help='cuda device, i.e. 0 or 0,1,2,3 or cpu')

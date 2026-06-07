@@ -13,6 +13,10 @@
 *.TIF
 *.TIFF
 *.HEIC
+!examples/*.jpg
+!examples/*.jpeg
+!examples/*.png
+!deploy/*.png
 *.mp4
 *.mov
 *.MOV
@@ -30,6 +34,7 @@ runs/*
 !data/*.sh
 
 results*.csv
+!deploy/results.csv
 
 # Datasets -------------------------------------------------------------------------------------------------------------
 coco/
@@ -44,6 +49,7 @@ VOC/
 # Neural Network weights -----------------------------------------------------------------------------------------------
 *.weights
 *.pt
+!weights/README.md
 *.pb
 *.onnx
 *.mlmodel

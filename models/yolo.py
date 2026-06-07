@@ -3,7 +3,7 @@
 YOLO-specific modules
 
 Usage:
-    $ python path/to/models/yolo.py --cfg yolov5s.yaml
+    $ python models/yolo.py --cfg models/yolomsft_decoupled.yaml
 """
 
 import argparse
@@ -83,8 +83,67 @@ class Detect(nn.Module):
         return grid, anchor_grid
 
 
+class DecoupledDetect(nn.Module):
+    stride = None  # strides computed during build
+    onnx_dynamic = False  # ONNX export parameter
+
+    def __init__(self, nc=80, anchors=(), ch=(), inplace=True):
+        super().__init__()
+        self.nc = nc  # number of classes
+        self.no = nc + 5  # outputs per anchor: [x,y,w,h,obj,cls...]
+        self.nl = len(anchors)  # number of detection layers
+        self.na = len(anchors[0]) // 2  # number of anchors
+        self.grid = [torch.zeros(1)] * self.nl
+        self.anchor_grid = [torch.zeros(1)] * self.nl
+        self.register_buffer('anchors', torch.tensor(anchors).float().view(self.nl, -1, 2))
+
+        # Lightweight decoupled head: shared stem + separated reg/obj/cls prediction convs
+        self.stems = nn.ModuleList(Conv(c, c, 3, 1) for c in ch)
+        self.reg_preds = nn.ModuleList(nn.Conv2d(c, self.na * 4, 1) for c in ch)
+        self.obj_preds = nn.ModuleList(nn.Conv2d(c, self.na * 1, 1) for c in ch)
+        self.cls_preds = nn.ModuleList(nn.Conv2d(c, self.na * self.nc, 1) for c in ch)
+        self.inplace = inplace
+
+    def forward(self, x):
+        z = []
+        x = x if isinstance(x, list) else list(x)
+        for i in range(self.nl):
+            feat = self.stems[i](x[i])
+            reg = self.reg_preds[i](feat)
+            obj = self.obj_preds[i](feat)
+            cls = self.cls_preds[i](feat)
+            x[i] = torch.cat((reg, obj, cls), 1)  # [B, na*(4+1+nc), H, W]
+
+            bs, _, ny, nx = x[i].shape
+            x[i] = x[i].view(bs, self.na, self.no, ny, nx).permute(0, 1, 3, 4, 2).contiguous()
+
+            if not self.training:
+                if self.grid[i].shape[2:4] != x[i].shape[2:4] or self.onnx_dynamic:
+                    self.grid[i], self.anchor_grid[i] = self._make_grid(nx, ny, i)
+
+                y = x[i].sigmoid()
+                if self.inplace:
+                    y[..., 0:2] = (y[..., 0:2] * 2. - 0.5 + self.grid[i]) * self.stride[i]  # xy
+                    y[..., 2:4] = (y[..., 2:4] * 2) ** 2 * self.anchor_grid[i]  # wh
+                else:
+                    xy = (y[..., 0:2] * 2. - 0.5 + self.grid[i]) * self.stride[i]
+                    wh = (y[..., 2:4] * 2) ** 2 * self.anchor_grid[i]
+                    y = torch.cat((xy, wh, y[..., 4:]), -1)
+                z.append(y.view(bs, -1, self.no))
+
+        return x if self.training else (torch.cat(z, 1), x)
+
+    def _make_grid(self, nx=20, ny=20, i=0):
+        d = self.anchors[i].device
+        yv, xv = torch.meshgrid([torch.arange(ny).to(d), torch.arange(nx).to(d)])
+        grid = torch.stack((xv, yv), 2).expand((1, self.na, ny, nx, 2)).float()
+        anchor_grid = (self.anchors[i].clone() * self.stride[i]) \
+            .view((1, self.na, 1, 1, 2)).expand((1, self.na, ny, nx, 2)).float()
+        return grid, anchor_grid
+
+
 class Model(nn.Module):
-    def __init__(self, cfg='yolov5s.yaml', ch=3, nc=None, anchors=None):  # model, input channels, number of classes
+    def __init__(self, cfg='models/yolomsft_decoupled.yaml', ch=3, nc=None, anchors=None):  # model, input channels, number of classes
         super().__init__()
         if isinstance(cfg, dict):
             self.yaml = cfg  # model dict
@@ -107,8 +166,8 @@ class Model(nn.Module):
         self.inplace = self.yaml.get('inplace', True)
 
         # Build strides, anchors
-        m = self.model[-1]  # Detect()
-        if isinstance(m, Detect):
+        m = self.model[-1]  # Detect()/DecoupledDetect()
+        if isinstance(m, (Detect, DecoupledDetect)):
             s = 256  # 2x min stride
             m.inplace = self.inplace
             m.stride = torch.tensor([s / x.shape[-2] for x in self.forward(torch.zeros(1, ch, s, s))])  # forward
@@ -183,7 +242,7 @@ class Model(nn.Module):
         return y
 
     def _profile_one_layer(self, m, x, dt):
-        c = isinstance(m, Detect)  # is final layer, copy input as inplace fix
+        c = isinstance(m, (Detect, DecoupledDetect))  # is final layer, copy input as inplace fix
         o = thop.profile(m, inputs=(x.copy() if c else x,), verbose=False)[0] / 1E9 * 2 if thop else 0  # FLOPs
         t = time_sync()
         for _ in range(10):
@@ -198,19 +257,36 @@ class Model(nn.Module):
     def _initialize_biases(self, cf=None):  # initialize biases into Detect(), cf is class frequency
         # https://arxiv.org/abs/1708.02002 section 3.3
         # cf = torch.bincount(torch.tensor(np.concatenate(dataset.labels, 0)[:, 0]).long(), minlength=nc) + 1.
-        m = self.model[-1]  # Detect() module
-        for mi, s in zip(m.m, m.stride):  # from
-            b = mi.bias.view(m.na, -1)  # conv.bias(255) to (3,85)
-            b.data[:, 4] += math.log(8 / (640 / s) ** 2)  # obj (8 objects per 640 image)
-            b.data[:, 5:] += math.log(0.6 / (m.nc - 0.99)) if cf is None else torch.log(cf / cf.sum())  # cls
-            mi.bias = torch.nn.Parameter(b.view(-1), requires_grad=True)
+        m = self.model[-1]  # Detect()/DecoupledDetect() module
+        if isinstance(m, Detect):
+            for mi, s in zip(m.m, m.stride):  # from
+                b = mi.bias.view(m.na, -1)  # conv.bias(255) to (3,85)
+                b.data[:, 4] += math.log(8 / (640 / s) ** 2)  # obj (8 objects per 640 image)
+                b.data[:, 5:] += math.log(0.6 / (m.nc - 0.99)) if cf is None else torch.log(cf / cf.sum())  # cls
+                mi.bias = torch.nn.Parameter(b.view(-1), requires_grad=True)
+        elif isinstance(m, DecoupledDetect):
+            for obj_pred, cls_pred, s in zip(m.obj_preds, m.cls_preds, m.stride):
+                b_obj = obj_pred.bias.view(m.na, -1)  # [na, 1]
+                b_obj.data += math.log(8 / (640 / s) ** 2)  # obj prior
+                obj_pred.bias = torch.nn.Parameter(b_obj.view(-1), requires_grad=True)
+
+                b_cls = cls_pred.bias.view(m.na, -1)  # [na, nc]
+                cls_prior = math.log(0.6 / (m.nc - 0.99)) if cf is None else torch.log(cf / cf.sum())
+                b_cls.data += cls_prior
+                cls_pred.bias = torch.nn.Parameter(b_cls.view(-1), requires_grad=True)
 
     def _print_biases(self):
-        m = self.model[-1]  # Detect() module
-        for mi in m.m:  # from
-            b = mi.bias.detach().view(m.na, -1).T  # conv.bias(255) to (3,85)
-            LOGGER.info(
-                ('%6g Conv2d.bias:' + '%10.3g' * 6) % (mi.weight.shape[1], *b[:5].mean(1).tolist(), b[5:].mean()))
+        m = self.model[-1]  # Detect()/DecoupledDetect() module
+        if isinstance(m, Detect):
+            for mi in m.m:  # from
+                b = mi.bias.detach().view(m.na, -1).T  # conv.bias(255) to (3,85)
+                LOGGER.info(
+                    ('%6g Conv2d.bias:' + '%10.3g' * 6) % (mi.weight.shape[1], *b[:5].mean(1).tolist(), b[5:].mean()))
+        elif isinstance(m, DecoupledDetect):
+            for obj_pred, cls_pred in zip(m.obj_preds, m.cls_preds):
+                b_obj = obj_pred.bias.detach().view(m.na, -1)
+                b_cls = cls_pred.bias.detach().view(m.na, -1)
+                LOGGER.info(f'Decoupled obj bias mean: {b_obj.mean():.3g}, cls bias mean: {b_cls.mean():.3g}')
 
     # def _print_weights(self):
     #     for m in self.model.modules():
@@ -239,8 +315,8 @@ class Model(nn.Module):
     def _apply(self, fn):
         # Apply to(), cpu(), cuda(), half() to model tensors that are not parameters or registered buffers
         self = super()._apply(fn)
-        m = self.model[-1]  # Detect()
-        if isinstance(m, Detect):
+        m = self.model[-1]  # Detect()/DecoupledDetect()
+        if isinstance(m, (Detect, DecoupledDetect)):
             m.stride = fn(m.stride)
             m.grid = list(map(fn, m.grid))
             if isinstance(m.anchor_grid, list):
@@ -287,7 +363,7 @@ def parse_model(d, ch):  # model_dict, input_channels(3)
             c2 = args[1]
             args = [c1, c2]
             # c2 = ch[f[0]] + ch[f[1]]  # BiFPN
-        elif m is Detect:
+        elif m in [Detect, DecoupledDetect]:
             # args = [nc, anchors] initially
             input_channels_for_detect = []
             if isinstance(f, int) and f == -1:
@@ -300,10 +376,10 @@ def parse_model(d, ch):  # model_dict, input_channels(3)
                  input_channels_for_detect = [ch[x] for x in f]
             else:
                  # Handle error or other cases if necessary
-                 raise ValueError(f"Unsupported 'from' field type {type(f)} for Detect layer {i}")
+                 raise ValueError(f"Unsupported 'from' field type {type(f)} for {m.__name__} layer {i}")
 
             args.append(input_channels_for_detect) # args becomes [nc, anchors, [ch1, ch2, ch3]]
-            c2 = 0 # Detect layer doesn't have a single output channel dimension
+            c2 = 0 # detection layer doesn't have a single output channel dimension
 
             # Remove the potentially problematic check based on args[1] type, as args[1] is the anchors list
             # if isinstance(args[1], int):
@@ -334,7 +410,7 @@ def parse_model(d, ch):  # model_dict, input_channels(3)
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
-    parser.add_argument('--cfg', type=str, default='yolov5s.yaml', help='model.yaml')
+    parser.add_argument('--cfg', type=str, default='models/yolomsft_decoupled.yaml', help='model.yaml')
     parser.add_argument('--device', default='', help='cuda device, i.e. 0 or 0,1,2,3 or cpu')
     parser.add_argument('--profile', action='store_true', help='profile model speed')
     opt = parser.parse_args()

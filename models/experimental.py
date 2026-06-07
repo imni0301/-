@@ -11,6 +11,15 @@ from models.common import Conv
 from utils.downloads import attempt_download
 
 
+def _torch_load_compat(path, map_location=None):
+    # PyTorch >=2.6 defaults weights_only=True, which cannot load full YOLO checkpoints.
+    try:
+        return torch.load(path, map_location=map_location, weights_only=False)
+    except TypeError:
+        # Older PyTorch versions do not support the weights_only argument.
+        return torch.load(path, map_location=map_location)
+
+
 class CrossConv(nn.Module):
     # Cross Convolution Downsample
     def __init__(self, c1, c2, k=3, s=1, g=1, e=1.0, shortcut=False):
@@ -91,7 +100,7 @@ def attempt_load(weights, map_location=None, inplace=True, fuse=True):
     # Loads an ensemble of models weights=[a,b,c] or a single model weights=[a] or weights=a
     model = Ensemble()
     for w in weights if isinstance(weights, list) else [weights]:
-        ckpt = torch.load(attempt_download(w), map_location=map_location)  # load
+        ckpt = _torch_load_compat(attempt_download(w), map_location=map_location)  # load
         if fuse:
             model.append(ckpt['ema' if ckpt.get('ema') else 'model'].float().fuse().eval())  # FP32 model
         else:
